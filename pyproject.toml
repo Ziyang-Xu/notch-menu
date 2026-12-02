@@ -1,0 +1,17 @@
+[project]
+name = "notchmenu"
+version = "0.1.0"
+description = "刘海菜单: shows every menu-bar icon, including the ones hidden behind the MacBook notch, in a panel under the notch"
+requires-python = ">=3.12"
+dependencies = [
+    "pyobjc-framework-applicationservices>=11",
+    "pyobjc-framework-cocoa>=11",
+    "pyobjc-framework-quartz>=11",
+]
+
+[project.scripts]
+notchmenu = "notchmenu.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
