@@ -18,19 +18,23 @@ import threading
 import time
 
 import objc
+import Quartz
 from AppKit import (
     NSApplication,
     NSApplicationActivationPolicyAccessory,
     NSBackingStoreBuffered,
+    NSBox,
     NSButton,
     NSColor,
     NSEvent,
     NSFont,
     NSImage,
+    NSMakePoint,
     NSMakeRect,
+    NSMenu,
+    NSMenuItem,
     NSPanel,
     NSScreen,
-    NSStackView,
     NSStatusWindowLevel,
     NSTextField,
     NSVisualEffectView,
@@ -44,6 +48,7 @@ from ApplicationServices import (
     AXIsProcessTrustedWithOptions,
     AXUIElementCopyAttributeValue,
     AXUIElementCreateApplication,
+    AXUIElementGetPid,
     AXUIElementPerformAction,
     AXUIElementSetMessagingTimeout,
     AXValueGetValue,
@@ -53,7 +58,7 @@ from ApplicationServices import (
 )
 from Foundation import NSObject, NSTimer
 
-ROW_H, WIDTH = 30, 300
+ICON, GAP, PAD, DIVIDER = 30, 4, 7, 13       # one row of icons
 HOVER_S = 0.25                      # rest this long on the notch to open the panel
 AGENT_ID = "io.github.ziyang-xu.notchmenu"
 AGENT = os.path.expanduser(f"~/Library/LaunchAgents/{AGENT_ID}.plist")
@@ -62,6 +67,17 @@ SKIP = {"MenuBarAgent", "SystemUIServer", "Control Center", "ControlCenter", "Te
 
 # key codes for the ⌃⌥M hotkey (M is 46 on QWERTY and AZERTY)
 HOTKEY_CODE, CTRL, ALT = 46, 1 << 18, 1 << 19
+
+
+def below(view):
+    """Point just under a view's bottom-left corner, in its own coordinates (buttons are flipped)."""
+    h = view.bounds().size.height
+    return NSMakePoint(0, h + 6) if view.isFlipped() else NSMakePoint(0, -6)
+
+
+def ax_pid(el):
+    err, pid = AXUIElementGetPid(el, None)
+    return None if err else pid
 
 
 def ax(el, attr):
@@ -167,13 +183,17 @@ class Controller(NSObject):
         self.entered = False      # mouse has been over the panel since it opened
         self.by_key = False       # opened with ⌃⌥M: don't close just because the mouse is elsewhere
         self.armed = True         # after closing, the mouse must leave the notch before it reopens
+        self.screen = None
+        self.targets = []         # AX menu items behind the copied menu's entries
+        self.hint_panel = None
         return self
 
     # ------------------------------------------------------------ setup
     def applicationDidFinishLaunching_(self, _):
         AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
         NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(0.08, self, "tick:", None, True)
-        NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(1 << 10, self.keyDown_)      # key down
+        NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(1 << 10, self.keyDown_)      # key down (other apps)
+        NSEvent.addLocalMonitorForEventsMatchingMask_handler_(1 << 10, self.localKey_)      # ... and ours
         NSEvent.addGlobalMonitorForEventsMatchingMask_handler_((1 << 1) | (1 << 3), self.clickElsewhere_)
         print("刘海菜单 running: rest the mouse on the notch, or press ⌃⌥M", flush=True)
 
@@ -188,6 +208,11 @@ class Controller(NSObject):
             self.performSelectorOnMainThread_withObject_waitUntilDone_("toggle:", None, False)
         elif event.keyCode() == 53:                        # Esc
             self.hide()
+
+    @objc.python_method
+    def localKey_(self, event):
+        self.keyDown_(event)
+        return event
 
     @objc.python_method
     def clickElsewhere_(self, event):                      # clicks in other apps (not on our panel)
@@ -228,23 +253,26 @@ class Controller(NSObject):
     def inside(self, r, p):
         return r.origin.x <= p.x <= r.origin.x + r.size.width and r.origin.y <= p.y <= r.origin.y + r.size.height
 
-    # ------------------------------------------------------------ panel
+    # ------------------------------------------------------------ panel: one row of icons
     @objc.python_method
     def show(self, screen=None, by_key=False):
         screen = screen or NSScreen.mainScreen()
         items = self.scanner.get()
         # hidden: no position, or "placed" left of the notch (only app menus live there)
-        nx0, nx1, _ = notch_zone(NSScreen.mainScreen())
-        has_notch = NSScreen.mainScreen().auxiliaryTopRightArea().size.width > 0
+        nx0, nx1, h = notch_zone(screen)
+        has_notch = screen.auxiliaryTopRightArea().size.width > 0
         cut = nx1 if has_notch else 0
         hidden = [t for t in items if t[3] < cut]
         shown = sorted([t for t in items if t[3] >= cut], key=lambda t: -t[3])
         self.items = hidden + shown
-        rows = len(self.items) + 4
-        height = rows * ROW_H + 24
-        x0, x1, h = notch_zone(screen)
+        self.screen = screen
+
+        n = len(self.items)
+        width = PAD * 2 + n * (ICON + GAP) + (DIVIDER if hidden and shown else 0) + ICON
+        height = ICON + PAD * 2
         fr = screen.frame()
-        rect = NSMakeRect((x0 + x1) / 2 - WIDTH / 2, fr.origin.y + fr.size.height - h - height - 4, WIDTH, height)
+        left = min(max((nx0 + nx1) / 2 - width / 2, fr.origin.x + 8), fr.origin.x + fr.size.width - width - 8)
+        rect = NSMakeRect(left, fr.origin.y + fr.size.height - h - height - 6, width, height)
         if self.panel is None:
             self.panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
                 rect, NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel, NSBackingStoreBuffered, False)
@@ -256,43 +284,28 @@ class Controller(NSObject):
             self.panel.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces
                                               | NSWindowCollectionBehaviorFullScreenAuxiliary)
         self.panel.setFrame_display_(rect, False)
-        bg = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, WIDTH, height))
+        bg = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, width, height))
         bg.setMaterial_(5)                                 # menu
-        bg.setState_(1)                                    # active
+        bg.setState_(1)                                    # always active
         bg.setWantsLayer_(True)
-        bg.layer().setCornerRadius_(12)
+        bg.layer().setCornerRadius_(height / 2)
         bg.layer().setMasksToBounds_(True)
-        stack = NSStackView.alloc().initWithFrame_(NSMakeRect(8, 8, WIDTH - 16, height - 16))
-        stack.setOrientation_(1)                           # vertical
-        stack.setAlignment_(1)                             # leading
-        stack.setSpacing_(0)
 
-        def header(text):
-            t = NSTextField.labelWithString_(text)
-            t.setFont_(NSFont.systemFontOfSize_weight_(11, 0.3))
-            t.setTextColor_(NSColor.secondaryLabelColor())
-            t.setFrameSize_((WIDTH - 24, ROW_H - 6))
-            stack.addArrangedSubview_(t)
-
-        header(f"被刘海挡住的图标 · {len(hidden)}" if hidden else "没有被挡住的图标")
+        x = PAD
         for i, (_who, icon, _item, _x, _w, label) in enumerate(self.items):
-            if i == len(hidden):
-                header("菜单栏上可见的图标")
-            stack.addArrangedSubview_(self.row(i, icon, label))
-        foot = NSStackView.alloc().init()
-        foot.setOrientation_(0)
-        for title, sel in (("开机启动" + (" ✓" if os.path.exists(AGENT) else ""), "toggleLogin:"), ("退出", "quit:")):
-            b = NSButton.buttonWithTitle_target_action_(title, self, sel)
-            b.setBordered_(False)
-            b.setFont_(NSFont.systemFontOfSize_(11))
-            b.setContentTintColor_(NSColor.secondaryLabelColor())
-            foot.addArrangedSubview_(b)
-        hint = NSTextField.labelWithString_("⌃⌥M")
-        hint.setFont_(NSFont.systemFontOfSize_(11))
-        hint.setTextColor_(NSColor.tertiaryLabelColor())
-        foot.addArrangedSubview_(hint)
-        stack.addArrangedSubview_(foot)
-        bg.addSubview_(stack)
+            if i == len(hidden) and hidden:
+                line = NSBox.alloc().initWithFrame_(NSMakeRect(x + DIVIDER / 2 - 0.5, PAD + 3, 1, ICON - 6))
+                line.setBoxType_(2)                        # separator
+                bg.addSubview_(line)
+                x += DIVIDER
+            b = self.icon_button(icon, label + ("（被刘海挡住）" if i < len(hidden) else ""), "pick:", i, x)
+            if i < len(hidden):
+                b.setAlphaValue_(1.0)
+            bg.addSubview_(b)
+            x += ICON + GAP
+        more = self.icon_button(NSImage.imageWithSystemSymbolName_accessibilityDescription_("ellipsis.circle", None),
+                                "刘海菜单设置", "more:", -1, x)
+        bg.addSubview_(more)
         self.panel.setContentView_(bg)
         self.panel.orderFrontRegardless()
         self.away_ticks = 0
@@ -300,19 +313,17 @@ class Controller(NSObject):
         self.by_key = by_key
 
     @objc.python_method
-    def row(self, i, icon, label):
-        b = NSButton.buttonWithTitle_target_action_("  " + label, self, "pick:")
-        b.setTag_(i)
+    def icon_button(self, icon, tip, action, tag, x):
+        b = NSButton.alloc().initWithFrame_(NSMakeRect(x, PAD, ICON, ICON))
         b.setBordered_(False)
-        b.setAlignment_(0)                                 # left
-        b.setFont_(NSFont.systemFontOfSize_(13))
-        icon = icon or NSImage.imageNamed_("NSApplicationIcon")
-        icon.setSize_((18, 18))
+        b.setTarget_(self)
+        b.setAction_(action)
+        b.setTag_(tag)
+        icon = (icon or NSImage.imageNamed_("NSApplicationIcon")).copy()
+        icon.setSize_((ICON - 4, ICON - 4))
         b.setImage_(icon)
-        b.setImagePosition_(2)                             # image left of title
-        b.setFrameSize_((WIDTH - 24, ROW_H))
-        b.widthAnchor().constraintEqualToConstant_(WIDTH - 24).setActive_(True)
-        b.heightAnchor().constraintEqualToConstant_(ROW_H).setActive_(True)
+        b.setImagePosition_(1)                             # image only
+        b.setToolTip_(tip)
         return b
 
     @objc.python_method
@@ -321,14 +332,127 @@ class Controller(NSObject):
         if self.panel is not None:
             self.panel.orderOut_(None)
 
+    # ------------------------------------------------------------ opening an item
     def pick_(self, sender):
         i = sender.tag()
+        if not 0 <= i < len(self.items):
+            return
+        who, _icon, item, _x, _w, _label = self.items[i]
+        real = ax(item, "AXChildren")
+        if real:                                           # a normal menu: show a copy right here
+            self.pop_copy(real[0], sender)
+            return
+        self.hide()                                        # custom click handling: press it and see
+        pid = ax_pid(item)
+        threading.Thread(target=self.press_and_check, args=(item, who, pid), daemon=True).start()
+
+    @objc.python_method
+    def pop_copy(self, ax_menu, button):
+        """Rebuild the item's menu (titles, check marks, submenus, disabled lines) as our own NSMenu
+        under the clicked icon; choosing an entry presses the real one (works with the menu closed)."""
+        self.targets = []
+
+        def build(ax_m):
+            m = NSMenu.alloc().init()
+            m.setAutoenablesItems_(False)
+            for el in ax(ax_m, "AXChildren") or []:
+                title = ax(el, "AXTitle") or ""
+                sub = ax(el, "AXChildren") or []
+                if not title and not sub:
+                    m.addItem_(NSMenuItem.separatorItem())
+                    continue
+                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, "choose:" if not sub else None, "")
+                mi.setTarget_(self)
+                mi.setEnabled_(bool(ax(el, "AXEnabled")))
+                if ax(el, "AXMenuItemMarkChar"):
+                    mi.setState_(1)
+                if sub:
+                    mi.setSubmenu_(build(sub[0]))
+                else:
+                    mi.setTag_(len(self.targets))
+                    self.targets.append(el)
+                m.addItem_(mi)
+            return m
+
+        menu = build(ax_menu)
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        menu.popUpMenuPositioningItem_atLocation_inView_(None, below(button), button)   # blocks while open
         self.hide()
-        if 0 <= i < len(self.items):
-            item = self.items[i][2]
-            # pressing an item blocks until its menu closes: never on the main thread
-            threading.Thread(target=lambda: (time.sleep(0.05), AXUIElementPerformAction(item, "AXPress")),
+        NSApplication.sharedApplication().hide_(None)      # give the keyboard back to the app you were in
+
+    def choose_(self, sender):
+        i = sender.tag()
+        if 0 <= i < len(self.targets):
+            el = self.targets[i]
+            threading.Thread(target=lambda: (time.sleep(0.05), AXUIElementPerformAction(el, "AXPress")),
                              daemon=True).start()
+
+    @objc.python_method
+    def press_and_check(self, item, who, pid):
+        """Apps that draw their own menu: press the item; if nothing shows up, explain why."""
+        def windows():
+            return {w["kCGWindowNumber"] for w in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, 0)
+                    if w["kCGWindowOwnerPID"] == pid}
+        before = windows()
+        time.sleep(0.05)
+        AXUIElementPerformAction(item, "AXPress")
+        time.sleep(0.8)
+        if not windows() - before:
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "hint:", f"「{who}」的图标被刘海挡住时打不开（它自己处理点击）。请在 系统设置 → 菜单栏 里关掉一些图标，给它腾出位置。", False)
+
+    def hint_(self, text):
+        screen = self.screen or NSScreen.mainScreen()
+        nx0, nx1, h = notch_zone(screen)
+        fr = screen.frame()
+        label = NSTextField.wrappingLabelWithString_(text)
+        label.setFont_(NSFont.systemFontOfSize_(12))
+        label.setPreferredMaxLayoutWidth_(320)
+        size = label.fittingSize()
+        w, hh = size.width + 28, size.height + 20
+        rect = NSMakeRect((nx0 + nx1) / 2 - w / 2, fr.origin.y + fr.size.height - h - hh - 6, w, hh)
+        if getattr(self, "hint_panel", None) is None:
+            p = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                rect, NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel, NSBackingStoreBuffered, False)
+            p.setLevel_(NSStatusWindowLevel + 1)
+            p.setOpaque_(False)
+            p.setBackgroundColor_(NSColor.clearColor())
+            p.setHasShadow_(True)
+            p.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary)
+            self.hint_panel = p
+        self.hint_panel.setFrame_display_(rect, False)
+        bg = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, w, hh))
+        bg.setMaterial_(5)
+        bg.setState_(1)
+        bg.setWantsLayer_(True)
+        bg.layer().setCornerRadius_(12)
+        label.setFrame_(NSMakeRect(14, 10, size.width, size.height))
+        bg.addSubview_(label)
+        self.hint_panel.setContentView_(bg)
+        self.hint_panel.orderFrontRegardless()
+        self.performSelector_withObject_afterDelay_("hideHint:", None, 5.0)
+
+    def hideHint_(self, _):
+        if getattr(self, "hint_panel", None) is not None:
+            self.hint_panel.orderOut_(None)
+
+    def more_(self, sender):
+        m = NSMenu.alloc().init()
+        m.setAutoenablesItems_(False)
+        for title, sel, on in (("开机启动", "toggleLogin:", os.path.exists(AGENT)),
+                               ("快捷键 ⌃⌥M · 或鼠标停在刘海上", None, False),
+                               ("退出刘海菜单", "quit:", False)):
+            mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, sel, "")
+            if sel:
+                mi.setTarget_(self)
+            else:
+                mi.setEnabled_(False)
+            mi.setState_(1 if on else 0)
+            m.addItem_(mi)
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        m.popUpMenuPositioningItem_atLocation_inView_(None, below(sender), sender)
+        self.hide()
+        NSApplication.sharedApplication().hide_(None)
 
     def toggleLogin_(self, _):
         if os.path.exists(AGENT):
